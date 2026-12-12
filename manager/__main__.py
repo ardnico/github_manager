@@ -1,0 +1,163 @@
+"""Run the personal manager locally. Standard output is one JSON document."""
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+
+from .core import apply_observations, encode, initialize, latest, observe, projection, put, report, sync, version
+from .planning import moment, stamp, validate
+
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def difference(before, after):
+    old = before.get("placed", {})
+    new = after["placed"]
+    return {k: {"before": old.get(k), "after": new.get(k)}
+            for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
+
+
+def execute(db, args, now):
+    command = args.command
+    config = load(args.config) if args.config else {}
+    revision = version(db)
+    if command == "history":
+        return [dict(revision=r, kind=k, name=n, recorded=t, value=json.loads(v))
+                for r, k, n, t, v in db.execute("SELECT revision,kind,name,recorded,value FROM history ORDER BY revision")]
+    if command == "import":
+        data = load(args.file)
+        validate(data)
+        if revision and args.revision != revision:
+            raise ValueError(f"refresh status and pass --revision {revision}")
+        previous = latest(db, "data").get("tasks", {})
+        original = {t["id"]: t for t in previous.get("tasks", [])}
+        for task in data["tasks"]:
+            old = original.get(task["id"], {})
+            if old.get("baseline"):
+                task["baseline"] = old["baseline"]
+        if original.keys() - {t["id"] for t in data["tasks"]}:
+            raise ValueError("missing existing task IDs in replacement")
+        put(db, "data", "tasks", data)
+        return dict(revision=version(db))
+    data = latest(db, "data").get("tasks")
+    if data is None:
+        raise ValueError("import a task file first")
+    approved = latest(db, "approved").get("plan", {})
+    if command == "observe":
+        count = observe(db, "manual", load(args.file), data)
+        return dict(changed=count, revision=version(db))
+    if command == "approve":
+        proposal = latest(db, "proposal")[args.id]
+        if revision != proposal["revision"]:
+            raise ValueError("stale proposal, plan again")
+        put(db, "approved", "plan", proposal)
+        return dict(approved=args.id, revision=version(db))
+    if command == "estimate":
+        if args.revision != revision:
+            raise ValueError("refresh revision")
+        task = next((t for t in data["tasks"] if t["id"] == args.id), None)
+        if task is None:
+            raise ValueError("unknown task")
+        task.update(minutes=args.minutes, estimate_basis=args.basis)
+        validate(data)
+        put(db, "data", "tasks", data)
+        return dict(revision=version(db))
+    if command == "run":
+        sync(db, config["sources"], data, now)
+    statuses = latest(db, "sync")
+    events = sorted((e for e in latest(db, "event").values() if moment(e["at"]) <= now),
+                    key=lambda e: moment(e["at"]))
+    result = dict(revision=version(db), as_of=stamp(now), sources=statuses)
+    if command == "status":
+        return dict(result, data=data, approved=approved, events=events)
+    data = apply_observations(data, events)
+    if command == "interrupt":
+        changed = load(args.file)
+        validate(changed)
+        changed = apply_observations(changed, events)
+        base = approved.get("plan") or projection(data, events, now)
+        for label, allowed in (("protect", False), ("consume", True)):
+            plan = projection(changed, events, now, allowed)
+            result[label] = dict(plan=plan, changes=difference(base, plan))
+        return result
+    plan = projection(data, events, now, args.use_reserve)
+    result.update(plan=plan, changes=difference(approved.get("plan", {}), plan))
+    if command in ("plan", "run"):
+        result["id"] = uuid4().hex
+        put(db, "proposal", result["id"], result)
+    if command in ("report", "run"):
+        result["report"] = report(data, events, plan, now, config, args.days)
+        for name, state in statuses.items():
+            if not state["ok"]:
+                result["report"]["markdown"] += (
+                    f'\n取得未確認 {name}（最終成功 {state["last_success"] or "不明"}）'
+                )
+        if command == "run":
+            order = sorted(plan["placed"], key=lambda key: plan["placed"][key]["start"])
+            signal = dict(order=order, actions=plan["actions"], missed=plan["missed"], upper=plan["upper_missed"],
+                          constraints=[{k: v for k, v in t.items() if k in ("id", "minutes", "due", "start", "target", "release")}
+                                       for t in data["tasks"]],
+                          windows=data["windows"], resources=data.get("resources", {}),
+                          completed=plan["completed"], failures=sorted(k for k, v in statuses.items() if not v["ok"]),
+                          checks=[t["id"] for t in data["tasks"] if t.get("check") and moment(t["check"]) <= now
+                                  and t["id"] not in plan["completed"]])
+            result["notify"] = put(db, "notification", "state", signal)
+            put(db, "run", result["id"], result)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--db", required=True)
+    parser.add_argument("--at", type=moment)
+    parser.add_argument("--config")
+    parser.add_argument("--format", choices=("json", "markdown", "csv"), default="json")
+    parser.add_argument("--revision", type=int)
+    parser.add_argument("--days", type=int, default=7)
+    parser.add_argument("--use-reserve", action="store_true")
+    parser.add_argument("--notify-only", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("import", "interrupt", "observe"):
+        sub.add_parser(name).add_argument("file")
+    for name in ("status", "history", "plan", "run", "report"):
+        sub.add_parser(name)
+    sub.add_parser("approve").add_argument("id")
+    estimate = sub.add_parser("estimate")
+    estimate.add_argument("id")
+    estimate.add_argument("minutes", type=int, nargs=3)
+    estimate.add_argument("--basis", required=True)
+    args = parser.parse_args()
+    if args.days < 1 or (args.notify_only and args.command != "run"):
+        parser.error("invalid days or notify-only mode")
+    if args.format != "json" and args.command != "report":
+        parser.error("--format markdown/csv requires report")
+    now = args.at or datetime.now().astimezone().replace(second=0, microsecond=0)
+    os.umask(0o077)
+    db = sqlite3.connect(args.db, timeout=10)
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            initialize(db)
+            result = execute(db, args, now)
+            body = encode(result) if args.format == "json" else result["report"][args.format]
+    finally:
+        db.close()
+    if not args.notify_only or result["notify"]:
+        print(body, end="" if args.format == "csv" else "\n")
+    if args.command == "run" and any(not v["ok"] for v in result["sources"].values()):
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error, AttributeError, IndexError, OverflowError) as exc:
+        print(f"manager: {exc}", file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,16 @@
+{
+  "sources": {
+    "demo": {
+      "type": "json",
+      "path": "examples/events.json"
+    }
+  },
+  "columns": {
+    "title": "作業",
+    "baseline": "計画日",
+    "actual": "実績",
+    "forecast": "見込み",
+    "remaining": "未達条件",
+    "refs": "根拠"
+  }
+}
