@@ -1,4 +1,5 @@
 {
+  "public_refs": {"demo": ["P-1", "M-1", "T-1"]},
   "sources": {
     "demo": {
       "type": "json",

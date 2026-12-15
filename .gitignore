@@ -4,3 +4,5 @@ __pycache__/
 *.sqlite*
 *.jsonl
 .private/
+*-schedule.csv
+*-input.json

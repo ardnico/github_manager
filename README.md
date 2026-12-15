@@ -1,6 +1,10 @@
-# github_manager — Personal Manager v0.5
+# github_manager — Personal Manager v0.5.1
 
 開発・保守を並行する個人向けのタスク管理キット。Python CLI が予定と実績を SQLite に記録し、本人の空き枠、無人実行、設備、依存関係を考慮して計画を作る。Copilot / Codex の `personal-manager` が、着手順の理由、割り込みへの対応、調整依頼、週報の文案をまとめる。
+
+v0.5.1では初回アクセスでDBスキーマを2に更新する。旧版へ戻す可能性がある場合は旧DBを保存し、試行はコピーか新規DBで行う。収集先の許可範囲、観測本文の扱い、通知の再送は[運用ガイド](docs/operations.md)を参照。
+
+旧版の未承認案は使えない。移行後は状態を確認し、再度 plan を実行する。外部の参照先は既定で照合IDに置き換える。[v0.5.1の再受入手順](docs/reacceptance-051.md)
 
 ## 5分で試す
 
