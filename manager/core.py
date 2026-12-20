@@ -88,8 +88,9 @@ def deliver(db, result, notify_only, output):
             if retries[-1]["id"] == result["id"]:
                 retries.pop()
             if retries:
+                # A stored report can contain references permitted only when it was generated.
                 for retry in retries:
-                    if "planner" not in retry and "report" in retry:
+                    if "report" in retry:
                         retry.pop("report")
                         retry["report_withheld"] = True
                 payload["replayed"] = retries

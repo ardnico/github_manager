@@ -210,6 +210,43 @@ class Release051(unittest.TestCase):
             self.assertEqual(retry["id"], "one")
             self.assertNotIn("report", retry)
 
+    def test_replay_withholds_reports_independent_of_planner_and_keeps_history(self):
+        first = {"id": "legacy", "report": {"csv": "old-authorized-ref"}, "plan": {"work": 20}}
+        second = {"id": "current-planner", "planner": "0.5.1",
+                  "report": {"markdown": "revoked-ref"}, "plan": {"work": 30}}
+        current = {"id": "retry", "planner": "0.5.1",
+                   "report": {"rows": [{"refs": "obs-current"}]}, "plan": {"work": 30}}
+        with self.db:
+            queue_run(self.db, first, {"work": 20})
+            queue_run(self.db, second, {"work": 30})
+            queue_run(self.db, current, {"work": 30})
+
+        original = latest(self.db, "run")
+        output = io.StringIO()
+        deliver(self.db, current, True, output)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["report"], current["report"])
+        self.assertEqual(payload["replayed"], [
+            {**{k: v for k, v in notice.items() if k != "report"}, "report_withheld": True}
+            for notice in (first, second)
+        ])
+        self.assertEqual(latest(self.db, "run"), original)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM outbox").fetchone(), (0,))
+
+    def test_current_notification_keeps_report_while_replayed_report_is_withheld(self):
+        with self.db:
+            old = {"id": "old", "planner": "future-planner", "report": {"csv": "past-ref"}}
+            queue_run(self.db, old, {"change": 1})
+            current = {"id": "current", "report": {"csv": "current-ref"}}
+            queue_run(self.db, current, {"change": 2})
+        output = io.StringIO()
+        deliver(self.db, current, False, output)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["report"], current["report"])
+        self.assertEqual(payload["replayed"], [
+            {"id": "old", "planner": "future-planner", "notify": True, "report_withheld": True}
+        ])
+
     def test_legacy_and_changed_proposals(self):
         from argparse import Namespace
         from manager.__main__ import execute
